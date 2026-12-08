@@ -2,7 +2,7 @@ import { chromium } from 'playwright'
 import { readFileSync, mkdirSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { DOCX_B64, XLSX_B64 } from '../office-fixtures.mjs'
+import { DOCX_B64, XLSX_B64, XLSX_EDGE_B64 } from '../office-fixtures.mjs'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 mkdirSync(join(HERE, '..', 'shots', 'office'), { recursive: true })
@@ -17,7 +17,7 @@ const page = await browser.newPage({ viewport: { width: 1400, height: 920 } })
 const errors = []
 page.on('pageerror', (e) => errors.push('pageerror: ' + e.message))
 await page.addInitScript(readFileSync(join(HERE, '..', 'mock-fs.js'), 'utf8'))
-await page.addInitScript(({ xlsx, docx }) => {
+await page.addInitScript(({ xlsx, docx, edge }) => {
   window.__installMockFs()
   const root = window.__mockRoot
   const sample = root._children.get('개발 환경.md')
@@ -27,9 +27,10 @@ await page.addInitScript(({ xlsx, docx }) => {
     { kind: 'file', name, _data: data, _lastModified: Date.now() },
   ))
   put('판매표.xlsx', bytes(xlsx))
+  put('천행 장부.xlsx', bytes(edge))
   put('안내문.docx', bytes(docx))
   put('옛문서.doc', bytes(docx))          // 확장자만 옛것. 열지 못한다고 알려야 합니다
-}, { xlsx: XLSX_B64, docx: DOCX_B64 })
+}, { xlsx: XLSX_B64, docx: DOCX_B64, edge: XLSX_EDGE_B64 })
 
 const open = async (label, selector) => {
   await page.click(`.tree-row:has-text("${label}")`)
@@ -67,6 +68,32 @@ try {
     document.querySelector('.data-table tbody tr')?.textContent ?? null)
   console.log('  ' + String(second))
   expect('고른 시트가 그려짐', (second ?? '').includes('둘째 시트의 값'), String(second))
+
+  step('2-1. 시트는 1,000행까지 그리고 넘으면 셈만 알린다')
+  /*
+   * 500행으로 두었더니 천 줄짜리 시트의 뒤쪽 절반을 볼 수 없었습니다. 글 첨부(csv)
+   * 미리보기와 같은 잣대여야 같은 자료를 어느 형식으로 열어도 같은 만큼 보입니다.
+   */
+  await open('천행 장부', '.data-table')
+  const rowsNow = () => page.evaluate(() => ({
+    줄: document.querySelectorAll('.data-table tbody tr').length,
+    끝: document.querySelector('.data-table tbody tr:last-child td:nth-child(3)')?.textContent ?? '',
+    알림: document.querySelector('.text-preview .hint')?.textContent.trim() ?? '',
+  }))
+  const over = await rowsNow()
+  console.log('  넘침: ' + JSON.stringify(over))
+  expect('1,000행을 그림', over.줄 === 1000, String(over.줄))
+  // 머리글이 한 행이므로 1,000번째 행의 이름은 "줄 999" 입니다.
+  expect('마지막으로 그린 행이 1000번째', over.끝 === '줄 999', over.끝)
+  expect('전체 셈과 자른 사실을 알림', over.알림.includes('1200행') && over.알림.includes('앞 1000행만 표시'),
+    JSON.stringify(over.알림))
+  await page.click('.sheet-tabs button:text-is("딱맞음")')
+  await page.waitForTimeout(400)
+  const fit = await rowsNow()
+  console.log('  딱맞음: ' + JSON.stringify(fit))
+  expect('꼭 맞는 시트는 다 그림', fit.줄 === 1000, String(fit.줄))
+  // 다 보여 주는데 "앞 1000행만" 이라고 적으면 못 본 행이 있는 줄 압니다.
+  expect('자르지 않았으면 그 말을 적지 않음', !fit.알림.includes('앞 1000행만'), JSON.stringify(fit.알림))
 
   step('3. 워드를 고르면 글로 보인다')
   await open('안내문', '.text-preview.markdown-body')

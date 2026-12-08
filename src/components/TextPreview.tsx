@@ -10,8 +10,15 @@ interface TextPreviewProps {
   text: string
 }
 
-/** 표가 아주 크면 화면이 멎으므로 앞부분만 그립니다. */
-const MAX_ROWS = 500
+/**
+ * 표가 아주 크면 화면이 멎으므로 앞부분만 그립니다.
+ *
+ * 500행으로 두었더니 천 줄짜리 기록·내보낸 자료에서 **뒤쪽 절반을 아예 볼 수 없었습니다.**
+ * 1,000행이면 그런 파일을 끝까지 담고, 그려야 하는 칸은 열 수에 비례하므로(스무 열이면
+ * 2만 칸) 아직 한눈에 멎지 않습니다. 더 큰 표는 셈만 알려 주고 편집기나 원래 프로그램으로
+ * 넘깁니다 — 보기용 미리보기에 가상 스크롤을 들이는 것보다 그 편이 맞습니다.
+ */
+const MAX_ROWS = 1000
 
 export function TextPreview({ kind, path, text }: TextPreviewProps) {
   if (kind === 'table') return <TablePreview path={path} text={text} />

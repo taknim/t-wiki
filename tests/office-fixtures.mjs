@@ -22,6 +22,20 @@ XLSX.utils.book_append_sheet(long, XLSX.utils.aoa_to_sheet([
 ]), '긴표')
 export const XLSX_LONG_B64 = XLSX.write(long, { type: 'base64', bookType: 'xlsx' })
 
+/*
+ * 그리는 한도(1,000행) 둘레의 시트 둘. 엑셀 미리보기는 **머리글도 한 행으로** 셉니다.
+ * 넘는 것과 꼭 맞는 것이 함께 있어야 "어디서 자르는지" 와 "자르지 않았으면 그 말을
+ * 적지 않는지" 를 둘 다 가릴 수 있습니다.
+ */
+const rowsOf = (count) => [
+  ['번호', '이름'],
+  ...Array.from({ length: count - 1 }, (_, at) => [at + 1, `줄 ${at + 1}`]),
+]
+const edge = XLSX.utils.book_new()
+XLSX.utils.book_append_sheet(edge, XLSX.utils.aoa_to_sheet(rowsOf(1200)), '넘침')
+XLSX.utils.book_append_sheet(edge, XLSX.utils.aoa_to_sheet(rowsOf(1000)), '딱맞음')
+export const XLSX_EDGE_B64 = XLSX.write(edge, { type: 'base64', bookType: 'xlsx' })
+
 /** 워드는 규격대로 묶은 zip 입니다. 최소한의 부품만 넣어 파이썬으로 짓습니다. */
 const docx = (paragraphs) => execFileSync('python3', ['-c', `
 import base64, io, zipfile

@@ -31,6 +31,14 @@ await page.addInitScript(() => {
   put('어제 기록.log', '2026-10-13 09:00:00 INFO  문을 열었습니다\n2026-10-13 09:00:01 WARN  느립니다\n')
   put('작은 표.csv', 'id,name\n1,하나\n2,둘\n')
   put('도구.py', 'def hello(name):\n    return f"hi {name}"\n')
+  /*
+   * 제한을 **넘는** 표와 **꼭 맞는** 표. 둘이 다 있어야 "1,000행까지 그린다" 와
+   * "넘으면 셈만 알린다" 를 가릴 수 있습니다. 하나만 두면 자른 자리가 어디든 통과합니다.
+   */
+  const lines = (count) => 'id,name\n'
+    + Array.from({ length: count }, (_, at) => `${at + 1},줄${at + 1}`).join('\n') + '\n'
+  window.__vaultSeed('큰 표.csv', lines(1200))
+  window.__vaultSeed('딱 맞는 표.csv', lines(1000))
 })
 
 const open = async (name) => {
@@ -124,6 +132,35 @@ try {
   expect('코드는 두 모드', JSON.stringify(code.모드) === JSON.stringify(['편집', '미리보기']),
     JSON.stringify(code))
   expect('코드는 문법 강조로 그림', code.강조, JSON.stringify(code))
+
+  step('5-1. 표는 1,000행까지 그리고 넘으면 셈만 알린다')
+  /*
+   * 500행으로 두었더니 천 줄짜리 기록에서 뒤쪽 절반을 아예 볼 수 없었습니다. 그려야 하는
+   * 칸은 열 수에 비례하므로 끝이 있어야 하지만, 그 끝이 흔한 파일 크기보다 낮으면 안 됩니다.
+   */
+  await open('큰 표.csv')
+  await page.waitForSelector('.main .data-table', { timeout: 8000 })
+  const big = await page.evaluate(() => ({
+    줄: document.querySelectorAll('.main .data-table tbody tr').length,
+    알림: document.querySelector('.main .text-preview .hint')?.textContent ?? '',
+    끝줄: document.querySelector('.main .data-table tbody tr:last-child td:nth-child(2)')?.textContent ?? '',
+  }))
+  console.log('  ' + JSON.stringify(big))
+  expect('1,000행을 그림', big.줄 === 1000, String(big.줄))
+  expect('마지막으로 그린 줄이 1000번째', big.끝줄 === '1000', big.끝줄)
+  expect('전체 셈과 자른 사실을 알림', big.알림.includes('1200행') && big.알림.includes('앞 1000행만 표시'),
+    JSON.stringify(big.알림))
+
+  await open('딱 맞는 표.csv')
+  await page.waitForSelector('.main .data-table', { timeout: 8000 })
+  const exact = await page.evaluate(() => ({
+    줄: document.querySelectorAll('.main .data-table tbody tr').length,
+    알림: document.querySelector('.main .text-preview .hint')?.textContent ?? '',
+  }))
+  console.log('  ' + JSON.stringify(exact))
+  expect('꼭 맞는 표는 다 그림', exact.줄 === 1000, String(exact.줄))
+  // 다 보여 주고 있는데 "앞 1000행만" 이라고 적으면 못 본 줄이 있는 줄 압니다.
+  expect('자르지 않았으면 그 말을 적지 않음', !exact.알림.includes('앞 1000행만'), JSON.stringify(exact.알림))
 
   step('5-2. 갓 만든 파일은 쓰라고 편집으로 열린다')
   /*

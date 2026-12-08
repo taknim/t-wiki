@@ -16,7 +16,7 @@ interface SheetPreviewProps extends OfficePreviewProps {
 }
 
 /** 아주 큰 시트는 앞부분만 그립니다. 글 첨부 미리보기와 같은 잣대입니다. */
-const MAX_ROWS = 500
+const MAX_ROWS = 1000
 
 interface Sheet {
   name: string
