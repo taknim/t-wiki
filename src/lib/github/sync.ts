@@ -39,6 +39,15 @@ export interface RemoteSnapshot {
   files: Map<string, string>
   /** 저장소가 너무 커서 트리 응답이 잘렸는지. 잘렸다면 동기화하면 안 됩니다. */
   truncated: boolean
+  /**
+   * 기다릴 만큼 기다렸는데도 가지 끝이 **아직 뒤처진 채**였는지.
+   *
+   * 이 때의 `files` 는 옛 트리입니다. 그대로 견주면 우리가 지난 회차에 올린 글이
+   * 저장소에 없는 것처럼 보여 "저장소에서 수정" 으로 읽히고, 멀쩡한 로컬 파일 위에
+   * 옛 내용을 내려씁니다. 그러니 **가려내서 그 회차를 접어야** 합니다 —
+   * 모르는 채로 미는 것이 거절당하는 것보다 나쁩니다.
+   */
+  stale: boolean
 }
 
 function toRepoPath(config: GitHubConfig, path: string): string {
@@ -65,10 +74,8 @@ function toVaultPath(config: GitHubConfig, repoPath: string): string | null {
  */
 export const STALE_WAITS = [500, 1000, 2000, 4000, 8000]
 
-/** 가지 끝이 "따라왔는지" 를 가리는 조건. 둘 다 없으면 기다리지 않습니다. */
+/** 가지 끝이 "따라왔는지" 를 가리는 조건. 없으면 기다리지 않습니다. */
 export interface FreshCheck {
-  /** 이 커밋이 가지 끝에 설 때까지. 방금 우리가 올린 커밋입니다. */
-  wanted?: string | null
   /** 가지 끝이 이 자리를 벗어날 때까지. 우리가 이미 지나온 자리(지난 커밋의 부모)입니다. */
   passed?: string | null
   /** 기다리기 시작할 때. 화면에 "아직 안 보인다" 고 적어 주는 데 씁니다. */
@@ -76,16 +83,14 @@ export interface FreshCheck {
 }
 
 /**
- * 읽어 온 가지 끝이 **우리가 아는 것보다 뒤처져 있는지**.
+ * 읽어 온 가지 끝이 **우리가 이미 지나온 자리**인지.
  *
- * `wanted` 는 "이것이어야 한다"(방금 올린 커밋), `passed` 는 "이것이면 안 된다"(이미
- * 지나온 자리)입니다. 둘을 따로 두는 것은 물음이 서로 다르기 때문입니다 — 올린 직후에는
- * 무엇이 서야 하는지 알지만, 다음 회차에는 그 사이에 남이 무엇을 올렸을지 알 수 없어
- * "적어도 거기는 아니다" 만 말할 수 있습니다.
+ * 말할 수 있는 것은 "적어도 거기는 아니다" 뿐입니다. 그 사이에 남이 무엇을 올렸을지는
+ * 알 수 없으니, 처음 보는 커밋이면 뒤처진 것이 아니라 남이 올린 것으로 봅니다 — 그쪽은
+ * 기다려도 풀리지 않고 계획을 다시 세워야 하는 일입니다.
  */
 export function isBehind(head: api.HeadInfo | null, check: FreshCheck): boolean {
   if (!head) return false
-  if (check.wanted) return head.commitSha !== check.wanted
   if (check.passed) return head.commitSha === check.passed
   return false
 }
@@ -103,7 +108,10 @@ export async function scanRemote(
     head = await api.getHead(config)
   }
 
-  if (!head) return { head: null, files: new Map(), truncated: false }
+  // 다 기다리고도 그 자리면 옛 트리를 받게 됩니다. 받아 온 것을 쓰지 말라고 일러둡니다.
+  const stale = isBehind(head, check)
+
+  if (!head) return { head: null, files: new Map(), truncated: false, stale: false }
 
   const { entries, truncated } = await api.getTree(config, head.treeSha)
   const files = new Map<string, string>()
@@ -120,7 +128,7 @@ export async function scanRemote(
     files.set(vaultPath, entry.sha)
   }
 
-  return { head, files, truncated }
+  return { head, files, truncated, stale }
 }
 
 /**
@@ -220,6 +228,9 @@ export function buildPlan(
   const movedTo = new Set(renames.values())
 
   for (const path of [...paths].sort()) {
+    // 부딪힘이 남긴 사본은 양쪽 어디에 있어도 건드리지 않습니다.
+    if (isConflictCopy(path)) continue
+
     const localSha = local.get(path)
     const remoteSha = remote.get(path)
     const base = synced[path]
@@ -274,8 +285,36 @@ function stamp(): string {
   return `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())} ${pad(now.getHours())}${pad(now.getMinutes())}`
 }
 
-function conflictPath(path: string): string {
-  return `${path.replace(/\.md$/i, '')} (저장소 사본 ${stamp()}).md`
+/**
+ * 부딪힌 저장소 쪽 내용을 남겨 둘 자리.
+ *
+ * **확장자를 그대로 둡니다.** 예전에는 `.md` 를 떼고 `.md` 를 붙였는데, 마크다운이 아닌
+ * 파일은 뗄 것이 없어 `CHART.html (저장소 사본 …).md` 가 되었습니다. 그러면 사본이
+ * 통째로 마크다운 문서로 취급되어 문서 목록·검색·동기화에 끼어들고, 열어 봐도 원래
+ * 프로그램으로 열리지 않습니다.
+ */
+export function conflictPath(path: string, when = stamp()): string {
+  const slash = path.lastIndexOf('/')
+  const name = path.slice(slash + 1)
+  // 숨김 파일(`.gitignore`)은 앞 점을 확장자로 보면 이름이 통째로 날아갑니다.
+  const dot = name.lastIndexOf('.')
+  const stem = dot > 0 ? name.slice(0, dot) : name
+  const extension = dot > 0 ? name.slice(dot) : ''
+  return `${path.slice(0, slash + 1)}${stem} (저장소 사본 ${when})${extension}`
+}
+
+/**
+ * 부딪힘이 남긴 사본인지.
+ *
+ * **사본은 동기화 대상이 아닙니다.** 로컬에만 두고 사람이 견주어 보고 지우는 흔적입니다.
+ * 올려 버리면 다음 회차에 다른 기기로 내려가고, 그 기기에서 또 부딪혀 사본의 사본이
+ * 생깁니다(실제로 그렇게 한 회차에 사본 셋이 저장소까지 올라갔습니다).
+ *
+ * 옛 이름(`… (저장소 사본 …).md`)도 같이 걸러 냅니다. 이미 저장소에 올라간 사본이
+ * 삭제 전파가 꺼진 폴더에서 "로컬에서 삭제됨 → 복원" 으로 되살아나지 않게 합니다.
+ */
+export function isConflictCopy(path: string): boolean {
+  return / \(저장소 사본 \d{4}-\d{2}-\d{2} \d{4}\)(\.[^./]+)?$/.test(path.split('/').pop() ?? path)
 }
 
 /** 무엇을 했는지 갈래. 커밋 글에서 이 차례대로 묶어 보여 줍니다. */
@@ -322,8 +361,6 @@ export interface ApplyOptions {
   remote: RemoteSnapshot
   synced: SyncState
   onProgress?: (done: number, total: number, path: string) => void
-  /** 저장소가 아직 우리 커밋을 보여 주지 않아 기다리는 중일 때. 화면에 적어 줍니다. */
-  onStale?: (ms: number) => void
 }
 
 export interface ApplyResult {
@@ -341,7 +378,7 @@ export interface ApplyResult {
 }
 
 export async function applyPlan(options: ApplyOptions): Promise<ApplyResult> {
-  const { root, config, plan, remote, onProgress, onStale } = options
+  const { root, config, plan, remote, onProgress } = options
   const synced: SyncState = { ...options.synced }
   const log: SyncLogLine[] = []
   let localChanged = false
@@ -389,10 +426,14 @@ export async function applyPlan(options: ApplyOptions): Promise<ApplyResult> {
     binaryUploads.set(path, new Uint8Array(await blob.arrayBuffer()))
   }
 
-  const resolveConflict = async (path: string) => {
+  /** 남긴 사본의 경로. 기록에 적어 주려고 돌려줍니다 — 어디서 났는지 모를 파일이 가장 무섭습니다. */
+  const resolveConflict = async (path: string): Promise<string | null> => {
     const sha = remote.files.get(path)
     // 저장소에 없으면 부딪힐 것도 없습니다. 새로 올리는 셈입니다.
-    if (!sha) return stageUpload(path, 'add')
+    if (!sha) {
+      await stageUpload(path, 'add')
+      return null
+    }
 
     /*
      * 즐겨찾기 파일은 어느 쪽을 고르지 않고 합칩니다.
@@ -405,22 +446,37 @@ export async function applyPlan(options: ApplyOptions): Promise<ApplyResult> {
       const merged = mergeFavorites(await fs.readFile(root, path), await api.getBlobText(config, sha))
       await fs.writeFile(root, path, merged)
       localChanged = true
-      return stageUpload(path, 'update')
+      await stageUpload(path, 'update')
+      return null
     }
 
-    if (config.conflictPolicy === 'remote-wins') return download(path)
-    if (config.conflictPolicy === 'local-wins') return stageUpload(path, 'update')
+    if (config.conflictPolicy === 'remote-wins') {
+      await download(path)
+      return null
+    }
+    if (config.conflictPolicy === 'local-wins') {
+      await stageUpload(path, 'update')
+      return null
+    }
 
     // keep-both: 저장소 버전을 사본으로 남기고 원래 자리에는 로컬 버전을 올립니다.
-    const remoteContent = await api.getBlobText(config, sha)
-    await fs.writeFile(root, conflictPath(path), remoteContent)
+    const copy = conflictPath(path)
+    if (isMarkdown(path)) {
+      await fs.writeFile(root, copy, await api.getBlobText(config, sha))
+    } else {
+      // 첨부를 글로 받아 쓰면 깨집니다. 그림·표·압축은 바이트 그대로여야 열립니다.
+      await fs.writeBinaryFile(root, copy, await api.getBlobBytes(config, sha))
+    }
     localChanged = true
     await stageUpload(path, 'update')
+    return copy
   }
 
   let done = 0
   for (const item of todo) {
     onProgress?.(done, totalSteps, item.path)
+    // 그 줄에 덧붙일 말(지금은 남긴 사본의 자리).
+    let note: string | null = null
     try {
       switch (item.action) {
         case 'upload-new':
@@ -441,11 +497,18 @@ export async function applyPlan(options: ApplyOptions): Promise<ApplyResult> {
         case 'delete-remote':
           deletions.add(item.path)
           break
-        case 'conflict':
-          await resolveConflict(item.path)
+        case 'conflict': {
+          const copy = await resolveConflict(item.path)
+          if (copy) note = `저장소 사본을 ${displayPath(copy)} 로 남김`
           break
+        }
       }
-      log.push({ path: item.path, action: item.action, status: 'ok', detail: item.reason })
+      log.push({
+        path: item.path,
+        action: item.action,
+        status: 'ok',
+        detail: note ? `${item.reason} · ${note}` : item.reason,
+      })
     } catch (cause) {
       /*
        * 줄마다의 실패에도 받아 온 것을 함께 적습니다. 글만 남기면 "A requested file or
@@ -470,28 +533,35 @@ export async function applyPlan(options: ApplyOptions): Promise<ApplyResult> {
   if (uploads.size > 0 || binaryUploads.size > 0 || deletions.size > 0) {
     onProgress?.(done, totalSteps, '커밋하는 중')
     try {
-      commitSha = await commitChanges(config, remote.head, uploads, binaryUploads, deletions, staged)
-
       /*
-       * 커밋된 실제 blob SHA 를 다시 읽어 기준점으로 삼습니다.
-       * 직접 계산한 값을 믿는 대신 서버가 저장한 값을 그대로 씁니다.
+       * 기준점은 **올리면서 서버가 매겨 준 blob SHA** 를 그대로 씁니다.
        *
-       * **방금 올린 커밋이 설 때까지 기다렸다 읽습니다.** 뒤처진 답을 그대로 받으면 옛
-       * 트리에서 SHA 를 찾게 되어 기준점이 비고, 다음 회차가 같은 파일을 다시 올립니다.
+       * 예전에는 커밋한 뒤 트리를 **다시 읽어** 경로마다 SHA 를 찾았습니다. 그런데 GitHub
+       * 은 쓴 직후의 읽기가 뒤처질 수 있어, 기다릴 만큼 기다려도 옛 트리가 오는 때가
+       * 있었습니다. 그러면 옛 SHA 가 기준점으로 들어앉아 다음 회차에 기준점·저장소·로컬
+       * 세 값이 모두 어긋나고, 멀쩡한 파일이 "양쪽 모두 수정" 으로 읽혀 사본이 생겼습니다.
+       * 조용히 틀리는 길이라 알아차리기도 어려웠습니다.
+       *
+       * `POST /git/blobs` 가 돌려주는 SHA 도 서버가 매긴 값이고, 트리는 그 blob 을 바로
+       * 가리키므로 트리에 적힐 값과 **같은 값**입니다. 되읽기를 걷어내니 뒤처진 읽기에
+       * 기댈 일이 없어지고, 회차마다 트리 전체 훑기도 두 번에서 한 번으로 줄었습니다.
        */
-      const fresh = await scanRemote(config, { wanted: commitSha, onWait: onStale })
-      for (const path of [...uploads.keys(), ...binaryUploads.keys()]) {
-        const sha = fresh.files.get(path)
-        if (sha) synced[path] = sha
-      }
+      const commit = await commitChanges(config, remote.head, uploads, binaryUploads, deletions, staged)
+      commitSha = commit.sha
+      for (const [path, sha] of commit.blobs) synced[path] = sha
       for (const path of deletions) delete synced[path]
 
       const changed = [...uploads.keys(), ...binaryUploads.keys(), ...deletions]
       for (const path of changed) {
         const line = log.find((entry) => entry.path === path && entry.status === 'ok')
-        if (line) line.detail = `${line.detail} · ${commitSha.slice(0, 7)}`
+        if (line) line.detail = `${line.detail} · ${commit.sha.slice(0, 7)}`
       }
     } catch (cause) {
+      /*
+       * 여기 오는 것은 **커밋이 올라가지 못한 것뿐**입니다. `commitChanges` 가 돌아온 뒤에는
+       * 더 이상 저장소에 묻지 않으므로(기준점을 서버가 준 blob SHA 로 바로 적습니다),
+       * 커밋은 올라갔는데 뒤이은 되읽기가 깨져 "커밋 실패" 로 적히는 일이 없습니다.
+       */
       const detail = cause instanceof Error ? cause.message : String(cause)
       staleRemote = /fast forward/i.test(detail)
       for (const line of log) {
@@ -510,6 +580,12 @@ export async function applyPlan(options: ApplyOptions): Promise<ApplyResult> {
   return { log, synced, localChanged, commitSha, parentSha: remote.head?.commitSha ?? null, staleRemote }
 }
 
+interface Committed {
+  sha: string
+  /** 볼트 기준 경로 → 서버가 매긴 blob SHA. 그대로 기준점이 됩니다. */
+  blobs: Map<string, string>
+}
+
 async function commitChanges(
   config: GitHubConfig,
   head: api.HeadInfo | null,
@@ -517,16 +593,21 @@ async function commitChanges(
   binaryUploads: Map<string, Uint8Array>,
   deletions: Set<string>,
   staged: Map<string, StagedKind>,
-): Promise<string> {
+): Promise<Committed> {
   const changes: api.TreeChange[] = []
+  const blobs = new Map<string, string>()
 
   // 업로드는 blob 을 먼저 만들어 SHA 로 참조합니다.
   // 트리에 본문을 직접 넣을 수도 있지만, blob 을 거치면 서버가 매긴 SHA 를 바로 받을 수 있습니다.
   for (const [path, content] of uploads) {
-    changes.push({ path: toRepoPath(config, path), sha: await api.createBlob(config, content) })
+    const sha = await api.createBlob(config, content)
+    blobs.set(path, sha)
+    changes.push({ path: toRepoPath(config, path), sha })
   }
   for (const [path, bytes] of binaryUploads) {
-    changes.push({ path: toRepoPath(config, path), sha: await api.createBinaryBlob(config, bytes) })
+    const sha = await api.createBinaryBlob(config, bytes)
+    blobs.set(path, sha)
+    changes.push({ path: toRepoPath(config, path), sha })
   }
   for (const path of deletions) {
     changes.push({ path: toRepoPath(config, path), sha: null })
@@ -543,5 +624,5 @@ async function commitChanges(
   if (head) await api.updateRef(config, commitSha)
   else await api.createRef(config, commitSha)
 
-  return commitSha
+  return { sha: commitSha, blobs }
 }

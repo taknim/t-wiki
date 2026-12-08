@@ -337,6 +337,19 @@ export function useGitHubSync({ root, ready, docs, assets, onBeforeSync, onLocal
           throw new Error('저장소가 너무 커서 파일 목록을 다 받지 못했습니다. 하위 폴더를 지정해 범위를 좁혀 주세요.')
         }
 
+        /*
+         * **기다려도 끝내 뒤처진 답이면 이 회차를 접습니다.**
+         *
+         * 그대로 밀면 옛 트리를 견주게 됩니다. 우리가 지난 회차에 올린 글이 저장소에
+         * 없는 것처럼 보여 "저장소에서 수정" 으로 읽히고, 멀쩡한 로컬 파일 위에 옛
+         * 내용을 내려씁니다. 거절당하는 것보다 나쁩니다 — 조용히 틀리기 때문입니다.
+         * `scanRemote` 가 이미 갑절씩 늘려 가며 15초 넘게 되읽었습니다. 그래도 그 자리면
+         * 재시도를 더 돌려도 대개 헛걸음이라, 바로 접고 까닭을 알립니다.
+         */
+        if (remote.stale) {
+          throw new Error('저장소가 아직 방금 올린 커밋을 보여 주지 않습니다. 잠시 뒤에 다시 동기화해 주세요.')
+        }
+
         // 기준점은 이 저장소·브랜치·하위 폴더 조합의 것만 씁니다.
         const signature = syncSignature(current)
         const synced = await loadSyncState(key, signature)
@@ -395,7 +408,6 @@ export function useGitHubSync({ root, ready, docs, assets, onBeforeSync, onLocal
           plan,
           remote,
           synced,
-          onStale,
           onProgress: (done, total, path) => setStatus((previous) => {
             const before = previous.progress?.steps ?? []
             const step: SyncStep | null = path === ''

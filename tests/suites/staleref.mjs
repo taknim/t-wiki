@@ -190,6 +190,56 @@ try {
   expect('까닭이 그대로 적힘',
     refused.까닭.some((one) => one.includes('fast forward')), JSON.stringify(refused.까닭))
   await page.screenshot({ path: join(HERE, '..', 'shots', 'staleref', '01-refused.png') })
+
+  step('5. 커밋한 뒤에는 가지 끝을 되읽지 않는다')
+  /*
+   * 예전에는 커밋하고 나서 트리를 **다시 읽어** 경로마다 blob SHA 를 찾아 기준점으로
+   * 삼았습니다. 그런데 바로 그 읽기가 뒤처질 수 있어, 기다릴 만큼 기다려도 옛 트리가
+   * 오는 때가 있었습니다. 그러면 옛 SHA 가 기준점에 들어앉고, 다음 회차에 기준점·저장소·
+   * 로컬 세 값이 모두 어긋나 멀쩡한 파일이 "양쪽 모두 수정" 으로 읽혔습니다.
+   * 올리면서 서버가 매겨 준 SHA 를 그대로 쓰면 되읽을 일이 없습니다(훑기도 반으로 줍니다).
+   */
+  /*
+   * 앞 걸음이 쉬지 않고 걸어 둔 거절 가운데 마지막 하나가 쓰이지 않고 남습니다.
+   * 그대로 두면 이 회차의 첫 커밋이 거절되어 재시도가 한 번 더 돌고, 가지 끝 읽기가
+   * 두 번이 됩니다 — 재면서 한 번 걸려 넘어진 자리입니다.
+   */
+  github.refuseNextRefUpdate(false)
+  await editDoc(' 되읽지 않기')
+  await openSync()
+  github.resetRefReads()
+  await syncNow()
+  console.log('  가지 끝 읽기: ' + github.refReads + '회')
+  expect('한 회차에 한 번만 읽음', github.refReads === 1, String(github.refReads))
+  // 기준점이 제대로 박혔다면 곧바로 또 돌려도 올릴 것이 없습니다.
+  await openSync()
+  await syncNow()
+  const settled = await lastRun()
+  console.log('  ' + JSON.stringify(settled))
+  expect('다음 회차는 올릴 것이 없음', settled.sum === '변화 없음' && settled.까닭.length === 0,
+    JSON.stringify(settled))
+
+  step('6. 기다려도 끝내 뒤처지면 그 회차를 접는다')
+  /*
+   * 뒤처진 답을 그대로 밀면 **옛 트리**를 견주게 됩니다. 지난 회차에 올린 글이 저장소에
+   * 없는 것처럼 보여 "저장소에서 수정" 으로 읽히고, 멀쩡한 로컬 파일 위에 옛 내용을
+   * 내려씁니다. 거절당하는 것보다 나쁩니다 — 조용히 틀리기 때문입니다.
+   */
+  await editDoc(' 끝내 뒤처짐')
+  const typed = await page.evaluate(() => window.__vaultText('개발 환경.md'))
+  await openSync()
+  // 기다리는 횟수(1 + STALE_WAITS 다섯 번)보다 한 번 더. 예산을 다 쓰고도 그 자리입니다.
+  github.staleReads(7)
+  await syncNow()
+  const folded = await lastRun()
+  const kept = await page.evaluate(() => window.__vaultText('개발 환경.md'))
+  const leftovers = await page.evaluate(() =>
+    [...window.__mockRoot._children.keys()].filter((one) => one.includes('저장소 사본')))
+  console.log('  ' + JSON.stringify(folded) + ' / 사본: ' + JSON.stringify(leftovers))
+  expect('까닭을 또렷이 적음', folded.sum.includes('아직 방금 올린 커밋을 보여 주지 않습니다'),
+    JSON.stringify(folded))
+  expect('옛 내용으로 덮지 않음', kept === typed, `${String(kept).slice(-20)} vs ${String(typed).slice(-20)}`)
+  expect('사본을 만들지 않음', leftovers.length === 0, JSON.stringify(leftovers))
 } catch (cause) {
   fail('묶음이 도중에 멈춤', cause instanceof Error ? (cause.stack ?? cause.message) : String(cause))
 } finally {

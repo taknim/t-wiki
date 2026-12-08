@@ -32,6 +32,14 @@ export function createGitHubMock() {
   let staleSha = null
   /** 다음 한 번의 가지 옮기기를 빨리 감기가 아니라고 거절할지. 진짜 끼어듦을 흉내 냅니다. */
   let refuseRefOnce = false
+  /*
+   * 가지 끝을 몇 번 읽었는지.
+   *
+   * 한 회차에 두 번 읽으면(처음 견주려고, 커밋한 뒤 또) 두 번째가 뒤처진 답을 받을 수
+   * 있고, 그 옛 트리에서 찾은 SHA 가 기준점으로 들어앉아 다음 회차를 망칩니다.
+   * 몇 번 읽는지를 밖에서 셀 수 있어야 "되읽지 않는다" 를 시험으로 지킬 수 있습니다.
+   */
+  let refReads = 0
 
   const nextSha = (kind) => `${kind}${String(++counter).padStart(38, '0')}`
   const json = (body, status = 200) => ({ status, body: JSON.stringify(body) })
@@ -98,6 +106,7 @@ export function createGitHubMock() {
     if (path.includes('/branches')) return reply(json([{ name: 'main' }]))
 
     if (path.includes('/git/ref/heads/')) {
+      refReads += 1
       if (!head) return reply(json({ message: 'Not Found' }, 404))
       // 뒤처진 답을 돌려주기로 해 두었으면 그동안 옛 커밋을 내놓습니다.
       if (staleLeft > 0) {
@@ -201,11 +210,14 @@ export function createGitHubMock() {
     },
     /** 지금 끝의 부모. 뒤처진 답으로 무엇이 나갈지 견줄 때 씁니다. */
     get parentSha() { return parents.get(head) ?? null },
+    /** 가지 끝을 읽은 횟수. 회차마다 0 으로 돌려 두고 셉니다. */
+    get refReads() { return refReads },
+    resetRefReads() { refReads = 0 },
     /**
      * 다음 한 번의 가지 옮기기를 거절합니다. 우리가 읽은 뒤 **다른 쪽이 먼저 올린** 경우와
      * 같은 답(422 Update is not a fast forward)을 돌려줍니다.
      */
-    refuseNextRefUpdate() { refuseRefOnce = true },
+    refuseNextRefUpdate(on = true) { refuseRefOnce = on },
     lastAuth() { return lastAuth },
     setSlow(ms) { slow = ms },
   }
